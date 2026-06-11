@@ -1,6 +1,7 @@
 import os
 import uuid
 import threading
+import logging
 
 from flask import Flask, send_from_directory, abort
 from telegram import Update
@@ -11,30 +12,44 @@ from telegram.ext import (
     filters,
 )
 
+# -------------------------
+# Logging Configuration
+# -------------------------
+logging.basicConfig(
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO
+)
+logger = logging.getLogger(__name__)
+
+# -------------------------
+# Configuration
+# -------------------------
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+if not BOT_TOKEN:
+    logger.error("❌ BOT_TOKEN environment variable is missing!")
 
-BASE_URL = "https://tg-image-url-bot-production.up.railway.app"
+# Allow fallback to railway URL or local URL for testing
+BASE_URL = os.getenv("BASE_URL", "https://tg-image-url-bot-production.up.railway.app").rstrip("/")
 
-IMAGE_DIR = "images"
+# Ensure absolute path for standard environments
+IMAGE_DIR = os.path.join(os.getcwd(), "images")
 os.makedirs(IMAGE_DIR, exist_ok=True)
 
 # -------------------------
 # Flask App
 # -------------------------
-
 app = Flask(__name__)
-
 
 @app.route("/")
 def home():
     return "Telegram Image URL Bot Running"
-
 
 @app.route("/images/<filename>")
 def serve_image(filename):
     path = os.path.join(IMAGE_DIR, filename)
 
     if not os.path.exists(path):
+        logger.warning(f"🔍 Requested image not found: {filename}")
         abort(404)
 
     return send_from_directory(
@@ -43,14 +58,19 @@ def serve_image(filename):
         as_attachment=False
     )
 
-
 # -------------------------
 # Telegram Handlers
 # -------------------------
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Safe check in case update doesn't have a message
+    message = update.effective_message
+    if not message or not message.photo:
+        return
+
     try:
-        photo = update.message.photo[-1]
+        photo = message.photo[-1]
+        logger.info(f"📸 Receiving photo. File ID: {photo.file_id}")
 
         file = await context.bot.get_file(photo.file_id)
 
@@ -58,15 +78,17 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         filepath = os.path.join(IMAGE_DIR, filename)
 
         await file.download_to_drive(filepath)
+        logger.info(f"💾 Downloaded photo to: {filepath}")
 
         image_url = f"{BASE_URL}/images/{filename}"
 
-        await update.message.reply_text(
+        await message.reply_text(
             f"✅ Image Uploaded Successfully\n\n{image_url}"
         )
 
     except Exception as e:
-        await update.message.reply_text(
+        logger.exception("❌ Error in photo_handler:")
+        await message.reply_text(
             f"❌ Error:\n{str(e)}"
         )
 
@@ -75,54 +97,66 @@ async def image_document_handler(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-    try:
-        document = update.message.document
+    message = update.effective_message
+    if not message or not message.document:
+        return
 
-        if not document.mime_type.startswith("image/"):
-            await update.message.reply_text(
+    try:
+        document = message.document
+
+        if not document.mime_type or not document.mime_type.startswith("image/"):
+            await message.reply_text(
                 "❌ Please send an image file."
             )
             return
 
+        logger.info(f"📄 Receiving document image. File ID: {document.file_id}")
         file = await context.bot.get_file(document.file_id)
 
-        ext = document.file_name.split(".")[-1]
+        # Fallback to jpg if the document doesn't have an extension
+        ext = document.file_name.split(".")[-1] if document.file_name and "." in document.file_name else "jpg"
         filename = f"{uuid.uuid4()}.{ext}"
 
         filepath = os.path.join(IMAGE_DIR, filename)
 
         await file.download_to_drive(filepath)
+        logger.info(f"💾 Downloaded document image to: {filepath}")
 
         image_url = f"{BASE_URL}/images/{filename}"
 
-        await update.message.reply_text(
+        await message.reply_text(
             f"✅ Image Uploaded Successfully\n\n{image_url}"
         )
 
     except Exception as e:
-        await update.message.reply_text(
+        logger.exception("❌ Error in image_document_handler:")
+        await message.reply_text(
             f"❌ Error:\n{str(e)}"
         )
 
-
 # -------------------------
-# Run Flask
+# Run Flask (Background)
 # -------------------------
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
-
+    logger.info(f"🌐 Starting Flask server on port {port}...")
     app.run(
         host="0.0.0.0",
-        port=port
+        port=port,
+        use_reloader=False  # Must be False to prevent threading loops
     )
 
-
 # -------------------------
-# Run Telegram Bot
+# Run Telegram Bot (Main Thread)
 # -------------------------
 
 def run_bot():
+    if not BOT_TOKEN:
+        logger.error("🛑 Cannot start bot: BOT_TOKEN is not set.")
+        return
+
+    logger.info("🤖 Starting Telegram Bot polling...")
     application = (
         Application.builder()
         .token(BOT_TOKEN)
@@ -143,13 +177,17 @@ def run_bot():
         )
     )
 
+    # run_polling runs safely on the main thread and intercepts OS termination signals
     application.run_polling()
 
 
 if __name__ == "__main__":
-    threading.Thread(
-        target=run_bot,
+    # 1. Start Flask in a background thread
+    flask_thread = threading.Thread(
+        target=run_flask,
         daemon=True
-    ).start()
+    )
+    flask_thread.start()
 
-    run_flask()
+    # 2. Run the Telegram Bot in the main thread (blocking)
+    run_bot()
