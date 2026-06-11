@@ -5,6 +5,7 @@ import logging
 import base64
 import mimetypes
 import io
+import asyncio
 from datetime import datetime
 
 # Flask 3.1.1 and Werkzeug 3.1.3
@@ -32,23 +33,47 @@ logger = logging.getLogger(__name__)
 # Configuration
 # -------------------------
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID")  # Must start with -100
-
 if not BOT_TOKEN:
     logger.warning("⚠️ BOT_TOKEN environment variable is missing! Server cannot run properly.")
-if not CHANNEL_ID:
-    logger.warning("⚠️ TELEGRAM_CHANNEL_ID is missing! Images will fail to back up to the channel.")
 
 BASE_URL = os.getenv("BASE_URL", "https://tg-image-url-bot-production.up.railway.app").rstrip("/")
 
-# Global Application instance to share Telegram bot client context with Flask
+# Global Application & Event Loop reference to share thread-safe async calls
 tg_application = None
+main_loop = None
+
+def get_channel_id():
+    """
+    Safely parses the TELEGRAM_CHANNEL_ID environment variable.
+    Converts string IDs (like '-100xxxx') into integers so Telegram API accepts them.
+    """
+    raw_id = os.getenv("TELEGRAM_CHANNEL_ID")
+    if not raw_id:
+        return None
+    raw_id = raw_id.strip()
+    
+    # Check if the channel ID is an integer
+    if (raw_id.startswith("-") and raw_id[1:].isdigit()) or raw_id.isdigit():
+        return int(raw_id)
+    return raw_id # Return as string if it is a username (e.g. '@mychannel')
 
 # Allowed file extensions for API upload
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'bmp'}
 
 def allowed_file(filename):
     return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def run_async_on_main_loop(coro):
+    """
+    Executes an asynchronous coroutine thread-safely on the main Telegram event loop
+    and blocks until the result is returned to the Flask thread.
+    """
+    global main_loop
+    if main_loop is None:
+        raise RuntimeError("Telegram event loop is not initialized yet.")
+    
+    future = asyncio.run_coroutine_threadsafe(coro, main_loop)
+    return future.result(timeout=30)  # Wait for a response up to 30s
 
 # -------------------------
 # HTML Templates
@@ -282,30 +307,25 @@ def view_image(file_id, ext):
 def serve_image(file_id, ext):
     """
     Downloads the file data directly from Telegram's cloud storage completely in-memory 
-    and streams it instantly to the user without writing to the disk.
+    and streams it instantly to the user without writing to the disk. Runs thread-safely.
     """
     global tg_application
     if not tg_application:
-        abort(500, "Bot context missing")
+        abort(500, "Bot service context missing")
 
     try:
-        # Request file location properties from telegram API using file_id context
+        # Request file location properties from telegram API using file_id context thread-safely
         bot = tg_application.bot
+        tg_file = run_async_on_main_loop(bot.get_file(file_id))
         
-        # We need an asynchronous execution running context safely
-        import asyncio
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
+        # Download bytes directly to memory array
+        downloaded_bytes = run_async_on_main_loop(tg_file.download_to_memory())
+        out_bytes = io.BytesIO(downloaded_bytes)
         
-        tg_file = loop.run_until_complete(bot.get_file(file_id))
-        
-        # Download bytes streaming stream buffer natively inside RAM
-        out_bytes = io.BytesIO()
-        loop.run_until_complete(tg_file.download_to_memory(out_bytes))
-        out_bytes.seek(0)
-        loop.close()
+        mime_type, _ = mimetypes.guess_type(f"file.{ext}")
+        if not mime_type:
+            mime_type = "image/jpeg"
 
-        mime_type = mimetypes.types_map.get(f".{ext}", "image/jpeg")
         return send_file(out_bytes, mimetype=mime_type)
 
     except Exception as e:
@@ -319,8 +339,13 @@ def api_upload():
         return "", 200
 
     global tg_application
-    if not tg_application or not CHANNEL_ID:
-        return jsonify({"success": False, "error": {"message": "Server backing configuration missing"}}), 500
+    channel_id = get_channel_id()
+
+    if not tg_application or not channel_id:
+        return jsonify({
+            "success": False, 
+            "error": {"message": "Server backing configuration missing. Set TELEGRAM_CHANNEL_ID."}
+        }), 500
 
     try:
         file_bytes = None
@@ -346,24 +371,16 @@ def api_upload():
         if not file_bytes:
             return jsonify({"success": False, "error": {"message": "No valid image payload provided"}}), 400
 
-        # Send bytes stream array directly over to the Private channel
-        import asyncio
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        
-        # Uploading payload directly into Telegram architecture 
-        sent_msg = loop.run_until_complete(
+        # Direct channel media posting running safely on main loop
+        sent_msg = run_async_on_main_loop(
             tg_application.bot.send_photo(
-                chat_id=CHANNEL_ID,
+                chat_id=channel_id,
                 photo=file_bytes,
                 caption=f"API Upload - {orig_name}"
             )
         )
-        # Extract the cloud file id pointer safely
+        
         tg_file_id = sent_msg.photo[-1].file_id
-        loop.close()
-
-        # Generate links mapping to the file_id directly
         direct_url = f"{BASE_URL}/images/{tg_file_id}.{orig_ext}"
         viewer_url = f"{BASE_URL}/view/{tg_file_id}_{orig_ext}"
 
@@ -389,13 +406,16 @@ def api_upload():
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
-    if not message or not message.photo or not CHANNEL_ID:
+    channel_id = get_channel_id()
+    
+    if not message or not message.photo or not channel_id:
+        logger.warning("⚠️ Missing update fields or TELEGRAM_CHANNEL_ID is empty.")
         return
 
     try:
         # When a user texts the bot an image, forward it straight to the backup channel database
         sent_msg = await context.bot.send_photo(
-            chat_id=CHANNEL_ID,
+            chat_id=channel_id,
             photo=message.photo[-1].file_id,
             caption=f"Bot Upload from user: @{message.from_user.username or 'Unknown'}"
         )
@@ -411,12 +431,14 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
     except Exception as e:
         logger.error(f"Error handling bot photo: {e}")
-        await message.reply_text("❌ Cloud upload failed.")
+        await message.reply_text(f"❌ Cloud upload failed. Reason:\n{str(e)}")
 
 
 async def image_document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
-    if not message or not message.document or not CHANNEL_ID:
+    channel_id = get_channel_id()
+
+    if not message or not message.document or not channel_id:
         return
 
     try:
@@ -426,13 +448,12 @@ async def image_document_handler(update: Update, context: ContextTypes.DEFAULT_T
             return
 
         sent_msg = await context.bot.send_document(
-            chat_id=CHANNEL_ID,
+            chat_id=channel_id,
             document=document.file_id,
             caption=f"Bot Document Upload: {document.file_name}"
         )
         
         ext = document.file_name.split(".")[-1] if "." in document.file_name else "jpg"
-        # Document file_id can be sent directly to stream files raw
         tg_file_id = sent_msg.document.file_id
         
         direct_url = f"{BASE_URL}/images/{tg_file_id}.{ext}"
@@ -445,11 +466,22 @@ async def image_document_handler(update: Update, context: ContextTypes.DEFAULT_T
         )
     except Exception as e:
         logger.error(f"Error handling bot document: {e}")
+        await message.reply_text(f"❌ Cloud upload failed. Reason:\n{str(e)}")
 
 
 # -------------------------
 # Runtime Execution Initialization
 # -------------------------
+
+async def post_init(application: Application):
+    """
+    Hook to capture the active event loop generated inside application.run_polling()
+    and share it with the background Flask thread safely.
+    """
+    global main_loop
+    main_loop = asyncio.get_running_loop()
+    logger.info("✅ Core Event Loop initialized and captured successfully.")
+
 
 def run_flask():
     port = int(os.environ.get("PORT", 8080))
@@ -466,13 +498,14 @@ def run_bot():
     tg_application = (
         Application.builder()
         .token(BOT_TOKEN)
+        .post_init(post_init)
         .build()
     )
 
     tg_application.add_handler(MessageHandler(filters.PHOTO, photo_handler))
     tg_application.add_handler(MessageHandler(filters.Document.IMAGE, image_document_handler))
 
-    logger.info("🤖 Starting Telegram background service instance links...")
+    logger.info("🤖 Starting Telegram background service instance...")
     tg_application.run_polling()
 
 
